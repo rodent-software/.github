@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Download Vole LFS objects referenced by a new commit range.
+"""Download upstream LFS objects referenced by a new commit range.
 
 GitHub's pre-receive hook requires every LFS pointer in a new reference's
 history to have its object on GitHub LFS, including objects from pointer
 versions that were later replaced on the branch. This script walks every blob
 introduced by the commit range, reads the LFS pointers, and downloads the
-missing objects into .git/lfs/objects using Vole's public LFS batch endpoint.
+missing objects into .git/lfs/objects using the upstream forge's public LFS batch endpoint.
 """
 
 import argparse
@@ -104,7 +104,7 @@ def request_batch(endpoint, objects):
         headers={
             "Accept": "application/vnd.git-lfs+json",
             "Content-Type": "application/vnd.git-lfs+json",
-            "User-Agent": "vole-github-mirror",
+            "User-Agent": "forge-github-mirror",
         },
         method="POST",
     )
@@ -120,7 +120,7 @@ def download_one(item):
     total = 0
     request = urllib.request.Request(
         href,
-        headers={"User-Agent": "vole-github-mirror"},
+        headers={"User-Agent": "forge-github-mirror"},
     )
     with urllib.request.urlopen(request, timeout=300) as response, open(temporary, "wb") as output:
         while True:
@@ -165,10 +165,10 @@ def main():
         for entry in response.get("objects", []):
             oid = entry.get("oid")
             if "error" in entry:
-                raise SystemExit(f"Vole LFS error for {oid}: {entry['error']}")
+                raise SystemExit(f"upstream LFS error for {oid}: {entry['error']}")
             action = entry.get("actions", {}).get("download")
             if not action or "href" not in action:
-                raise SystemExit(f"Vole LFS gave no download action for {oid}")
+                raise SystemExit(f"upstream LFS gave no download action for {oid}")
             size = missing[oid]
             downloads.append(
                 (oid, size, action["href"], local_object_path(objects_dir, oid))

@@ -1,0 +1,111 @@
+name: Mirror Paca
+
+on:
+  schedule:
+    # Paca is the canonical forge; this keeps the GitHub mirror caught up.
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paca-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out automation repository
+        uses: actions/checkout@v4
+
+      - name: Configure deploy key
+        env:
+          DEPLOY_KEY: ${{ secrets.PACA_MIRROR_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_KEY" > "$HOME/.ssh/paca-mirror"
+          chmod 0600 "$HOME/.ssh/paca-mirror"
+          ssh-keyscan -t ed25519 github.com > "$HOME/.ssh/known_hosts"
+          chmod 0644 "$HOME/.ssh/known_hosts"
+
+      - name: Mirror main, vole, tags, and LFS objects from Paca
+        id: mirror
+        run: |
+          set -euo pipefail
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/paca-mirror -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          export GIT_LFS_SKIP_SMUDGE=1
+
+          work="$RUNNER_TEMP/paca-mirror"
+          rm -rf "$work"
+          git init -q -b mirror-config "$work"
+          cd "$work"
+          git remote add upstream https://rodent.software/paca.git
+          git remote add mirror git@github.com:rodent-software/paca.git
+          git lfs version
+
+          # Previous mirrored refs, used to fetch only the LFS objects in new
+          # commits since the last sync.
+          git fetch --no-tags mirror '+refs/heads/*:refs/remotes/mirror/*' || true
+          old_main="$(git rev-parse --verify -q refs/remotes/mirror/main || true)"
+          old_vole="$(git rev-parse --verify -q refs/remotes/mirror/vole || true)"
+          old_tags="$(git ls-remote --tags --refs mirror | awk '{print $1 " " $2}' | sort)"
+
+          git fetch --no-tags upstream \
+            '+refs/heads/main:refs/heads/main' \
+            '+refs/heads/vole:refs/heads/vole' \
+            '+refs/tags/*:refs/tags/*'
+          new_main="$(git rev-parse refs/heads/main)"
+          new_vole="$(git rev-parse refs/heads/vole)"
+          new_tags="$(git show-ref --tags | awk '{print $1 " " $2}' | sort)"
+
+          changed=false
+          if [ "$old_main" != "$new_main" ] || \
+             [ "$old_vole" != "$new_vole" ] || \
+             [ "$old_tags" != "$new_tags" ]; then
+            changed=true
+          fi
+
+          # Download every LFS object introduced by each changed ref's new
+          # commits. GitHub's pre-receive hook requires historical pointer
+          # versions too, not just the tree at the new tip.
+          for spec in "main:${old_main}:${new_main}" "vole:${old_vole}:${new_vole}"; do
+            name="${spec%%:*}"
+            rest="${spec#*:}"
+            old="${rest%%:*}"
+            new="${rest#*:}"
+            if [ "$old" = "$new" ]; then
+              continue
+            fi
+            echo "syncing LFS objects for $name ($old -> $new)"
+            python3 "$GITHUB_WORKSPACE/scripts/lfs_sync.py" \
+              --old "$old" --new "$new" \
+              --endpoint https://rodent.software/paca.git/info/lfs
+          done
+
+          # Upload the new LFS objects before moving the refs, so a failed upload
+          # leaves the mirror pointing at the last complete state.
+          if [ -d .git/lfs/objects ]; then
+            mapfile -t oids < <(
+              find .git/lfs/objects -type f -printf '%P\n' \
+                | awk -F/ '{print $3}' | sort -u
+            )
+            if [ "${#oids[@]}" -gt 0 ]; then
+              git lfs push --object-id mirror "${oids[@]}"
+            fi
+          fi
+
+          # Preserve main, vole, and tags exactly as Paca has them. The image
+          # store (paca) and published site (pages) branches are not source.
+          git push mirror \
+            '+refs/heads/main:refs/heads/main' \
+            '+refs/heads/vole:refs/heads/vole' \
+            '+refs/tags/*:refs/tags/*'
+
+          {
+            echo "main_sha=$new_main"
+            echo "vole_sha=$new_vole"
+            echo "changed=$changed"
+          } >> "$GITHUB_OUTPUT"

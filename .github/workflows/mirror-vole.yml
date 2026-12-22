@@ -87,7 +87,7 @@ jobs:
               continue
             fi
             echo "syncing LFS objects for $name ($old -> $new)"
-            python3 "$GITHUB_WORKSPACE/scripts/vole_lfs_sync.py" \
+            python3 "$GITHUB_WORKSPACE/scripts/lfs_sync.py" \
               --old "$old" --new "$new" \
               --endpoint https://rodent.software/vole.git/info/lfs
           done
