@@ -127,15 +127,6 @@ jobs:
           path: src
           fetch-depth: 1
 
-      - name: Prepare container build context
-        if: steps.mirror.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
-        run: |
-          set -euo pipefail
-          mkdir -p src/deploy/docker
-          cp containers/vole/entrypoint.sh containers/vole/vole.toml src/deploy/docker/
-          chmod 0755 src/deploy/docker/entrypoint.sh
-          printf '%s\n' .git data dist '*.deb' '*.rpm' '*.sbom.cdx.json' > src/.dockerignore
-
       - name: Set up QEMU
         if: steps.mirror.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
         uses: docker/setup-qemu-action@v3
@@ -157,7 +148,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: src
-          file: containers/vole/Dockerfile
+          file: src/deploy/docker/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
@@ -169,5 +160,5 @@ jobs:
             org.opencontainers.image.source=https://github.com/rodent-software/vole
             org.opencontainers.image.revision=${{ steps.mirror.outputs.main_sha }}
             org.opencontainers.image.version=main-${{ steps.mirror.outputs.main_short }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=vole
+          cache-to: type=gha,mode=max,scope=vole
