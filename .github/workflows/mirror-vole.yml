@@ -3,7 +3,7 @@ name: Mirror Vole and publish container image
 on:
   schedule:
     # Vole is the canonical forge; this keeps the GitHub mirror caught up.
-    - cron: "23 */4 * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions:
