@@ -32,44 +32,107 @@ jobs:
           ssh-keyscan -t ed25519 github.com > "$HOME/.ssh/known_hosts"
           chmod 0644 "$HOME/.ssh/known_hosts"
 
-      - name: Mirror main and tags from Vole
+      - name: Mirror main, vole, tags, and LFS objects from Vole
         id: mirror
         run: |
           set -euo pipefail
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/vole-mirror -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          export GIT_LFS_SKIP_SMUDGE=1
 
-          mirror="$RUNNER_TEMP/vole-mirror.git"
-          rm -rf "$mirror"
-          git init --bare "$mirror"
-          cd "$mirror"
+          work="$RUNNER_TEMP/vole-mirror"
+          rm -rf "$work"
+          git init -q -b mirror-config "$work"
+          cd "$work"
           git remote add upstream https://rodent.software/vole.git
           git remote add mirror git@github.com:rodent-software/vole.git
+          git lfs version
 
-          before="$(git ls-remote mirror refs/heads/main | awk '{print $1}')"
-          git fetch --no-tags --prune upstream \
+          # Previous mirrored refs, used to fetch only the LFS objects in paths
+          # that changed since the last sync.
+          git fetch --no-tags mirror '+refs/heads/*:refs/remotes/mirror/*'
+          old_main="$(git rev-parse --verify -q refs/remotes/mirror/main || true)"
+          old_vole="$(git rev-parse --verify -q refs/remotes/mirror/vole || true)"
+          old_tags="$(git ls-remote --tags --refs mirror | awk '{print $1 " " $2}' | sort)"
+
+          git fetch --no-tags upstream \
             '+refs/heads/main:refs/heads/main' \
+            '+refs/heads/vole:refs/heads/vole' \
             '+refs/tags/*:refs/tags/*'
-          sha="$(git rev-parse refs/heads/main)"
-          short="${sha:0:12}"
+          new_main="$(git rev-parse refs/heads/main)"
+          new_vole="$(git rev-parse refs/heads/vole)"
+          new_tags="$(git show-ref --tags | awk '{print $1 " " $2}' | sort)"
 
-          # Preserve tags and main exactly as Vole has them. This is a one-way
-          # mirror; the deploy key is only on the mirror repository.
+          changed=false
+          main_changed=false
+          if [ "$old_main" != "$new_main" ]; then
+            changed=true
+            main_changed=true
+          fi
+          if [ "$old_vole" != "$new_vole" ]; then
+            changed=true
+          fi
+          if [ "$old_tags" != "$new_tags" ]; then
+            changed=true
+          fi
+
+          # Fetch only LFS objects whose pointer paths changed. The vole branch
+          # carries issue attachments and release files as LFS pointers even
+          # though it has no .gitattributes, so git grep the pointer signature
+          # in the changed paths rather than relying on attributes.
+          for spec in "main:${old_main}:${new_main}" "vole:${old_vole}:${new_vole}"; do
+            name="${spec%%:*}"
+            rest="${spec#*:}"
+            old="${rest%%:*}"
+            new="${rest#*:}"
+            if [ "$old" = "$new" ]; then
+              continue
+            fi
+            if [ -z "$old" ]; then
+              git ls-tree -r --name-only "$new" > "$RUNNER_TEMP/paths-$name"
+            else
+              git diff --name-only --diff-filter=ACMR "$old" "$new" -- > "$RUNNER_TEMP/paths-$name"
+            fi
+            [ -s "$RUNNER_TEMP/paths-$name" ] || continue
+
+            mapfile -t lfs_paths < <(
+              git grep -l '^version https://git-lfs.github.com/spec/v1' "$new" -- \
+                $(cat "$RUNNER_TEMP/paths-$name") 2>/dev/null \
+                | sed "s|^$new:||" || true
+            )
+            if [ "${#lfs_paths[@]}" -gt 0 ]; then
+              include="$(IFS=,; echo "${lfs_paths[*]}")"
+              git lfs fetch upstream "$new" --include="$include"
+            fi
+          done
+
+          # Upload the newly fetched LFS objects before moving the refs, so a
+          # failed upload leaves the mirror pointing at the last complete state.
+          if [ -d .git/lfs/objects ]; then
+            mapfile -t oids < <(
+              find .git/lfs/objects -type f -printf '%P\n' \
+                | awk -F/ '{print $1 $2 $3}' | sort -u
+            )
+            if [ "${#oids[@]}" -gt 0 ]; then
+              git lfs push --object-id mirror "${oids[@]}"
+            fi
+          fi
+
+          # Preserve main, vole, and tags exactly as Vole has them. This is a
+          # one-way mirror; the deploy key is only on the mirror repository.
           git push mirror \
-            "+refs/heads/main:refs/heads/main" \
-            "+refs/tags/*:refs/tags/*"
+            '+refs/heads/main:refs/heads/main' \
+            '+refs/heads/vole:refs/heads/vole' \
+            '+refs/tags/*:refs/tags/*'
 
           {
-            echo "sha=$sha"
-            echo "sha_short=$short"
-            if [ "$before" != "$sha" ]; then
-              echo "changed=true"
-            else
-              echo "changed=false"
-            fi
+            echo "main_sha=$new_main"
+            echo "main_short=${new_main:0:12}"
+            echo "changed=$changed"
+            echo "main_changed=$main_changed"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check out mirrored Vole source
-        if: steps.mirror.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.mirror.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
         uses: actions/checkout@v4
         with:
           repository: rodent-software/vole
@@ -78,7 +141,7 @@ jobs:
           fetch-depth: 1
 
       - name: Prepare container build context
-        if: steps.mirror.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.mirror.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           mkdir -p src/deploy/docker
@@ -87,15 +150,15 @@ jobs:
           printf '%s\n' .git data dist '*.deb' '*.rpm' '*.sbom.cdx.json' > src/.dockerignore
 
       - name: Set up QEMU
-        if: steps.mirror.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.mirror.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
-        if: steps.mirror.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.mirror.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: steps.mirror.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.mirror.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -103,7 +166,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Vole image
-        if: steps.mirror.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        if: steps.mirror.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
         uses: docker/build-push-action@v6
         with:
           context: src
@@ -112,12 +175,12 @@ jobs:
           push: true
           tags: |
             ghcr.io/rodent-software/vole:latest
-            ghcr.io/rodent-software/vole:sha-${{ steps.mirror.outputs.sha_short }}
+            ghcr.io/rodent-software/vole:sha-${{ steps.mirror.outputs.main_short }}
           build-args: |
-            VERSION=main-${{ steps.mirror.outputs.sha_short }}
+            VERSION=main-${{ steps.mirror.outputs.main_short }}
           labels: |
             org.opencontainers.image.source=https://github.com/rodent-software/vole
-            org.opencontainers.image.revision=${{ steps.mirror.outputs.sha }}
-            org.opencontainers.image.version=main-${{ steps.mirror.outputs.sha_short }}
+            org.opencontainers.image.revision=${{ steps.mirror.outputs.main_sha }}
+            org.opencontainers.image.version=main-${{ steps.mirror.outputs.main_short }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
