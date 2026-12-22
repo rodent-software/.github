@@ -121,12 +121,3 @@ jobs:
             org.opencontainers.image.version=main-${{ steps.mirror.outputs.sha_short }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      - name: Ensure GHCR package is public
-        if: steps.mirror.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api -X PATCH \
-            orgs/rodent-software/packages/container/vole \
-            -f visibility=public >/dev/null
