@@ -110,7 +110,7 @@ jobs:
           if [ -d .git/lfs/objects ]; then
             mapfile -t oids < <(
               find .git/lfs/objects -type f -printf '%P\n' \
-                | awk -F/ '{print $1 $2 $3}' | sort -u
+                | awk -F/ '{print $3}' | sort -u
             )
             if [ "${#oids[@]}" -gt 0 ]; then
               git lfs push --object-id mirror "${oids[@]}"
