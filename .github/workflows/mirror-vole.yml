@@ -75,10 +75,9 @@ jobs:
             changed=true
           fi
 
-          # Fetch only LFS objects whose pointer paths changed. The vole branch
-          # carries issue attachments and release files as LFS pointers even
-          # though it has no .gitattributes, so git grep the pointer signature
-          # in the changed paths rather than relying on attributes.
+          # Download every LFS object introduced by each changed ref's new
+          # commits. GitHub's pre-receive hook requires historical pointer
+          # versions too, not just the tree at the new tip.
           for spec in "main:${old_main}:${new_main}" "vole:${old_vole}:${new_vole}"; do
             name="${spec%%:*}"
             rest="${spec#*:}"
@@ -87,26 +86,14 @@ jobs:
             if [ "$old" = "$new" ]; then
               continue
             fi
-            if [ -z "$old" ]; then
-              git ls-tree -r --name-only "$new" > "$RUNNER_TEMP/paths-$name"
-            else
-              git diff --name-only --diff-filter=ACMR "$old" "$new" -- > "$RUNNER_TEMP/paths-$name"
-            fi
-            [ -s "$RUNNER_TEMP/paths-$name" ] || continue
-
-            mapfile -t lfs_paths < <(
-              git grep -l '^version https://git-lfs.github.com/spec/v1' "$new" -- \
-                $(cat "$RUNNER_TEMP/paths-$name") 2>/dev/null \
-                | sed "s|^$new:||" || true
-            )
-            if [ "${#lfs_paths[@]}" -gt 0 ]; then
-              include="$(IFS=,; echo "${lfs_paths[*]}")"
-              git lfs fetch upstream "$new" --include="$include"
-            fi
+            echo "syncing LFS objects for $name ($old -> $new)"
+            python3 "$GITHUB_WORKSPACE/scripts/vole_lfs_sync.py" \
+              --old "$old" --new "$new" \
+              --endpoint https://rodent.software/vole.git/info/lfs
           done
 
-          # Upload the newly fetched LFS objects before moving the refs, so a
-          # failed upload leaves the mirror pointing at the last complete state.
+          # Upload the new LFS objects before moving the refs, so a failed upload
+          # leaves the mirror pointing at the last complete state.
           if [ -d .git/lfs/objects ]; then
             mapfile -t oids < <(
               find .git/lfs/objects -type f -printf '%P\n' \
